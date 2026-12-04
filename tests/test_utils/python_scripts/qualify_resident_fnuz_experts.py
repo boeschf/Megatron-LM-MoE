@@ -159,7 +159,7 @@ class ObservedBackend:
 
     def __getattr__(self, name):
         fn = getattr(self.backend, name)
-        if name not in ("weight", "row", "column"):
+        if name not in ("weight", "weight_rows", "weight_columns", "row", "column"):
             return fn
 
         def cast(value):
@@ -173,7 +173,10 @@ class ObservedBackend:
             self.calls[operation] += len(out)
             assert (layout, out[0].dtype) == OPERATIONS.get(operation, OPERATIONS["fc1_fwd"])
             assert operation in OPERATIONS or (operation == REPLAY_OP and len(out) == 1)
-            assert accumulate == operation.endswith("_wgrad")
+            # FC2 wgrad with a zero-padded output width writes an FP32 temporary instead
+            # of accumulating; the adapter then adds the real columns into main_grad.
+            padded_wgrad = operation == "fc2_wgrad" and out[0].shape[-1] % 256 == 0
+            assert accumulate == (operation.endswith("_wgrad") and not padded_wgrad)
         return self.backend.gemm(operation, a, b, out, layout=layout, accumulate=accumulate)
 
 
@@ -210,6 +213,9 @@ class CPUBackend:
     def weight(self, x):
         return qdq(x, self.fmt, (BLOCK, BLOCK))
 
+    # One emulated tensor serves both orientations.
+    weight_rows = weight_columns = weight
+
     def row(self, x):
         return qdq(x, self.fmt, (1, BLOCK))
 
@@ -235,6 +241,11 @@ class CPUBackend:
                 dest.add_(val)
             else:
                 dest.copy_(val)
+
+
+def weight_casts(backend):
+    """Weight quantizations of all orientations (FC1, FC2 forward, padded FC2 dgrad)."""
+    return sum(backend.casts[name] for name in ("weight", "weight_rows", "weight_columns"))
 
 
 def expect_error(fn, substr):
@@ -379,18 +390,19 @@ def cpu_check(*, replay=False):
         if replay:
             expected_calls[REPLAY_OP] = 2
         assert backend.calls == expected_calls
-        assert backend.casts == {"weight": 4, "row": 10, "column": 8}
+        # FFN 128 is padded to 256: per expert one FC1 and two FC2 weight quantizations.
+        assert backend.casts == {"weight": 2, "weight_rows": 2, "weight_columns": 2, "row": 10, "column": 8}
         expect_error(experts.drain, "no completed backward")
 
         x, p, _, _ = products[0]
         with torch.no_grad():
             y = experts(x, cases[0], p)
-            assert backend.casts["weight"] == 4
+            assert weight_casts(backend) == 6
             param = experts.fc1[0]
             param.data.mul_(-1.)
             torch.autograd.graph.increment_version(param)
             refreshed = experts(x, cases[0], p)
-            assert backend.casts["weight"] == 8 and not torch.equal(y, refreshed)
+            assert weight_casts(backend) == 12 and not torch.equal(y, refreshed)
         y = experts(x, cases[0], p)
         torch.autograd.graph.increment_version(experts.fc2[0])
         replay_calls = backend.calls[REPLAY_OP]
@@ -603,7 +615,7 @@ def native_check(device, trace_dir, *, replay=False):
             assert bias is None and y.dtype == torch.bfloat16
             assert (y.grad_fn.saved_rows[1] is None) == replay
         products.append((splits, x, p, dy, y))
-    assert backend.casts["weight"] == 12  # six active experts, each cached once
+    assert weight_casts(backend) == 18  # six active experts, each cached once (FC1, FC2, padded FC2)
     fn_deltas = []
     n_active = sum(bool(n) for s in cases for n in s)
     assert not ready and backend.calls == {"fc1_fwd": n_active, "fc2_fwd": n_active}
@@ -611,7 +623,8 @@ def native_check(device, trace_dir, *, replay=False):
         with torch.cuda.stream(producer):
             y.backward(dy)
     assert not ready and len(experts._pending) == 3
-    assert backend.casts == {"weight": 12, "row": 5 * n_active, "column": 4 * n_active}
+    assert backend.casts == {"weight": 6, "weight_rows": 6, "weight_columns": 6,
+                             "row": 5 * n_active, "column": 4 * n_active}
     base.wait_stream(producer)
     for case, (splits, x, p, dy, y) in enumerate((products[1], products[0], products[2])):
         start = 0

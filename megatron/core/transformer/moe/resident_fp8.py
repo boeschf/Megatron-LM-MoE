@@ -11,6 +11,11 @@ from torch.autograd.function import once_differentiable
 
 
 _BLOCK = 128
+# te_kittens' blockwise FP8 GEMM takes a 3-4x slower path when the output width is not a
+# multiple of 256 (FC2 dgrad and wgrad at FFN 1920). Those two GEMMs write a zero-padded
+# width and keep the real columns: padded weight columns and activations are zero, so the
+# real outputs are bit-identical on gfx942 (TE 2.17.1, image 910).
+_OUTPUT_TILE = 256
 _GROUPED_SELECTORS = (
     "NVTE_USE_CUTLASS_GROUPED_GEMM",
     "NVTE_USE_HIPKITTENS_GROUPED_GEMM",
@@ -57,11 +62,22 @@ class _NativeBackend:
             )
 
         self.weight = quantizer(2, True, True)
+        # TN (forward) reads row-wise weight data and NN (dgrad) column-wise data.
+        self.weight_rows = quantizer(2, True, False)
         self.row = quantizer(1, True, False)
         self.column = quantizer(1, False, True)
         self.activation = sssglu_forward
         self.activation_backward = sssglu_backward
         self._grouped = general_grouped_gemm
+
+    def weight_columns(self, value):
+        """Column-wise-only 2D blocks: TE on ROCm quantizes 2D blocks column-wise only
+        together with row-wise data, so quantize both and release the row-wise part."""
+        out = self.weight(value)
+        out.update_usage(rowwise_usage=False)
+        if out._rowwise_data is not None or out._columnwise_data is None:
+            raise RuntimeError("Expected a column-wise-only blockwise FNUZ weight")
+        return out
 
     @staticmethod
     def decode_row(value):
@@ -153,6 +169,8 @@ class ResidentFP8Experts:
         self.width, self.ffn = self.fc2[0].shape
         if self.width % _BLOCK or self.ffn % _BLOCK:
             raise ValueError("Resident FNUZ expert widths must be multiples of 128")
+        # Output width of the FC2 dgrad and wgrad GEMMs; equal to ffn when no padding is needed.
+        self.ffn_out = -(-self.ffn // _OUTPUT_TILE) * _OUTPUT_TILE
         for params, shape in (
             (self.fc1, (2 * self.ffn, self.width)),
             (self.fc2, (self.width, self.ffn)),
@@ -213,15 +231,22 @@ class ResidentFP8Experts:
             if i not in self._weights:
                 if not populate:
                     raise RuntimeError("Missing saved resident FNUZ expert weight generation")
-                self._weights[i] = (
-                    self._backend.weight(self.fc1[i].detach()),
-                    self._backend.weight(self.fc2[i].detach()),
-                )
+                # (FC1, FC2 for the forward, FC2 for dgrad). With padding, each FC2 copy keeps
+                # only the orientation its GEMM reads, so the cache does not grow.
+                fc2 = self.fc2[i].detach()
+                if self.ffn_out == self.ffn:
+                    fc2_fwd = fc2_dgrad = self._backend.weight(fc2)
+                else:
+                    fc2_fwd = self._backend.weight_rows(fc2)
+                    fc2_dgrad = self._backend.weight_columns(
+                        torch.nn.functional.pad(fc2, (0, self.ffn_out - self.ffn))
+                    )
+                self._weights[i] = (self._backend.weight(self.fc1[i].detach()), fc2_fwd, fc2_dgrad)
                 fresh = True
-            pair = self._weights[i]
-            for value in pair:
+            entry = self._weights[i]
+            for value in entry:
                 self._backend.keep_on(value, stream)
-            weights.append(pair)
+            weights.append(entry)
         if fresh:
             self._weights_ready = self._event(stream)
         return weights
@@ -329,14 +354,16 @@ class ResidentFP8Experts:
         weights = self._get_weights(groups, stream, populate=False)
 
         padded_dy = [g.pad(dy) for g in groups]
-        ds = self._destinations(groups, dy, self.ffn)
+        ds = self._destinations(groups, dy, self.ffn_out)
         backend.gemm(
             "fc2_dgrad",
-            [w[1] for w in weights],
+            [w[2] for w in weights],
             [backend.row(v) for v in padded_dy],
             ds,
             layout="NN",
         )
+        # Real columns only; the activation backward makes its own contiguous copy.
+        ds = [d_s[:, : self.ffn] for d_s in ds]
         dp = torch.empty_like(probs)
         da, sb_col = [], []
         for i, (g, d_s) in enumerate(zip(groups, ds)):
@@ -349,7 +376,12 @@ class ResidentFP8Experts:
             dp[g.start : g.start + g.count].copy_(d_p[: g.count])
             da.append(self._zero_tail(d_a, g))
             # Do not use forward S: it came from FC1's unquantized BF16 A.
-            sb_col.append(backend.column(self._zero_tail(backend.activation(a_b, p), g)))
+            s_b = self._zero_tail(backend.activation(a_b, p), g)
+            if self.ffn_out != self.ffn:
+                # Zero feature columns quantize to zero blocks and leave the real columns unchanged.
+                s_b = torch.nn.functional.pad(s_b, (0, self.ffn_out - self.ffn))
+            sb_col.append(backend.column(s_b))
+            del s_b
             del a_b
 
         dx = self._destinations(groups, dy, self.width)
@@ -410,9 +442,18 @@ class ResidentFP8Experts:
             out = [grads[params[i]] for i in record.active]
             for dest in out:
                 dest.record_stream(stream)
-            # Native gfx942 beta=1 reads/writes FP32 D directly: no FP32
-            # temporary matrix and no global gradient-accumulation fusion.
-            self._backend.gemm(operation, a, b, out, layout="NT", accumulate=True)
+            if operation == "fc2_wgrad" and self.ffn_out != self.ffn:
+                # Padded output width: an FP32 temporary, then one FP32 add of the real
+                # columns, the same single rounding as the beta=1 epilogue below.
+                tmp = [dest.new_empty((dest.shape[0], self.ffn_out)) for dest in out]
+                self._backend.gemm(operation, a, b, tmp, layout="NT")
+                for dest, value in zip(out, tmp):
+                    dest.add_(value[:, : self.ffn])
+                del tmp
+            else:
+                # Native gfx942 beta=1 reads/writes FP32 D directly: no FP32
+                # temporary matrix and no global gradient-accumulation fusion.
+                self._backend.gemm(operation, a, b, out, layout="NT", accumulate=True)
         # Include zero-expert and all-empty records. Both FC writes and prior
         # drains are ordered before any callback can make a bucket ready.
         for param in self.fc2 + self.fc1:
