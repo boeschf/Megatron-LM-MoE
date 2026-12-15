@@ -1483,12 +1483,18 @@ class TransformerConfig(ModelParallelConfig):
     lm_head_token_chunk_size: int = 0
     """Bound training output/CE logits to this many token positions per rank, or 0 to disable."""
 
+    lm_head_ce_save_stats: bool = False
+    """Save per-token FP32 statistics to skip cross-entropy replay in chunked LM-head backward."""
+
     def __post_init__(self):
         """Python dataclass method that is used to modify attributes after initialization.
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
         details.
         """
         super().__post_init__()
+
+        if self.lm_head_ce_save_stats and not self.lm_head_token_chunk_size:
+            raise ValueError("LM-head CE saved statistics require a nonzero LM-head token chunk size")
 
         if self.lm_head_token_chunk_size and (
             not 0 < self.lm_head_token_chunk_size <= 512

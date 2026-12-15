@@ -10,7 +10,11 @@ from types import SimpleNamespace
 import torch
 from torch import distributed as dist
 
-from megatron.core.fusions.fused_cross_entropy import fused_vocab_parallel_cross_entropy
+from megatron.core.fusions.fused_cross_entropy import (
+    full_vocab_cross_entropy_backward_from_stats,
+    full_vocab_cross_entropy_with_stats,
+    fused_vocab_parallel_cross_entropy,
+)
 from megatron.core.models.gpt.chunked_lm_head import chunked_lm_head_loss
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -107,6 +111,16 @@ def validate_config():
                  gradient_accumulation_fusion=False)
     assert TransformerConfig(**basic).lm_head_token_chunk_size == 0
     assert TransformerConfig(**basic, lm_head_token_chunk_size=512).lm_head_token_chunk_size == 512
+    assert not TransformerConfig(**basic, lm_head_token_chunk_size=512).lm_head_ce_save_stats
+    assert TransformerConfig(
+        **basic, lm_head_token_chunk_size=512, lm_head_ce_save_stats=True
+    ).lm_head_ce_save_stats
+    try:
+        TransformerConfig(**basic, lm_head_ce_save_stats=True)
+    except ValueError as exc:
+        assert "nonzero LM-head token chunk size" in str(exc), exc
+    else:
+        raise AssertionError("saved CE statistics require chunking")
     for other in ({"lm_head_token_chunk_size": 513}, {"lm_head_token_chunk_size": -1},
                   {"cross_entropy_fusion_impl": "te"}, {"gradient_accumulation_fusion": True},
                   {"bf16": False}, {"use_mup": True}, {"tensor_model_parallel_size": 2}):
@@ -116,6 +130,85 @@ def validate_config():
             assert "Chunked LM head" in str(exc), exc
         else:
             raise AssertionError(f"unsupported configuration passed: {other}")
+
+
+def check_saved_ce_gradient(device):
+    """Check masked rows, arbitrary upstream scales, and a dominant target against native CE."""
+    torch.manual_seed(1649)
+    vocab = 257
+    logits = torch.randn((3, 2, vocab), device=device).bfloat16()
+    target = torch.tensor([[0, 3], [4, 7], [-1, vocab]], device=device)
+    upstream = torch.tensor([[0.25, 0.0, -1.0], [1.5, -0.125, 2.0]], device=device).t()
+    # softmax[target] rounds to 1 in FP32 here, but the native loss and
+    # target derivative are nonzero.
+    logits[0, 0].zero_()
+    logits[0, 0, 0] = 40
+    original = logits.detach().requires_grad_()
+    expected_loss = fused_vocab_parallel_cross_entropy(original, target, dist.group.WORLD)
+    (expected_grad,) = torch.autograd.grad(expected_loss, original, upstream)
+    loss, stats = full_vocab_cross_entropy_with_stats(logits, target)
+    actual_grad = full_vocab_cross_entropy_backward_from_stats(logits, target, upstream, stats)
+    assert stats.dtype == torch.float32 and stats.shape == (3, *target.shape)
+    assert actual_grad.dtype == torch.bfloat16 and actual_grad.is_contiguous()
+    assert expected_loss[0, 0].item() > 0 and actual_grad[0, 0, 0].item() < 0
+    assert torch.count_nonzero(actual_grad[1, 0]).item() == 0
+    torch.testing.assert_close(loss, expected_loss, rtol=2e-6, atol=0)
+    # Permit one BF16 rounding step for fused GPU math, including the tiny target gradient.
+    torch.testing.assert_close(actual_grad, expected_grad, rtol=0.008 if device.type == "cuda" else 0, atol=0)
+
+
+def compare_saved_ce_head(device, shape, cap):
+    """Compare the two chunked paths, including saved tensors, tail chunks and head gradients."""
+    seq, batch, width, vocab = shape
+    generator = torch.Generator(device=device).manual_seed(1729)
+    x = (torch.randn(seq, batch, width, generator=generator, device=device) * 0.25).bfloat16()
+    w = (torch.randn(vocab, width, generator=generator, device=device) * 0.0167).bfloat16()
+    labels = torch.randint(vocab, (batch, seq), generator=generator, device=device)
+    upstream = torch.randn(batch, seq, device=device, generator=generator)
+    upstream[:, ::3] = 0
+    chunk_rows = cap // batch
+    chunks = (seq + chunk_rows - 1) // chunk_rows
+
+    def run(save_ce_stats, need_dx, need_dw):
+        hidden, weight = x.detach().requires_grad_(need_dx), w.detach().requires_grad_(need_dw)
+        baseline_loss_calls = []
+
+        def native_loss(target, logits):
+            baseline_loss_calls.append(1)
+            return fused_vocab_parallel_cross_entropy(logits, target.t().contiguous(), dist.group.WORLD).t()
+
+        saved = []
+
+        def record(tensor):
+            saved.append((tensor.shape, tensor.dtype))
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(record, lambda tensor: tensor):
+            loss = chunked_lm_head_loss(hidden, weight, labels, native_loss, cap, save_ce_stats=save_ce_stats)
+        loss.backward(upstream)
+        expected_saves = [(param.shape, param.dtype) for param in (hidden, weight, labels)]
+        if save_ce_stats:
+            expected_saves.append((torch.Size((3, seq, batch)), torch.float32))
+        assert saved == expected_saves
+        assert len(baseline_loss_calls) == (0 if save_ce_stats else 2 * chunks)
+        return loss.detach(), hidden.grad, weight.grad
+
+    # Exercise both gradients together, and both `needs_input_grad` branches on CPU.
+    modes = ((True, True), (True, False), (False, True)) if device.type == "cpu" else ((True, True),)
+    for need_dx, need_dw in modes:
+        stock, dx, dw = run(False, need_dx, need_dw)
+        candidate, candidate_dx, candidate_dw = run(True, need_dx, need_dw)
+        torch.testing.assert_close(candidate, stock, rtol=0, atol=LIMITS["loss_abs"])
+        for name, comparison, expected in (("dx", candidate_dx, dx), ("dw", candidate_dw, dw)):
+            if expected is None:
+                assert comparison is None
+            elif device.type == "cpu":
+                torch.testing.assert_close(comparison, expected, rtol=0, atol=0)
+            else:
+                metrics = errors(comparison, expected)
+                assert all(seen <= bound for seen, bound in zip(metrics, LIMITS[name], strict=True)), (
+                    name, metrics
+                )
 
 
 def check_gpt_route():
@@ -148,6 +241,11 @@ def check_gpt_route():
 
     chunked_loss = post(labels)
     assert model.output_layer.calls == 0
+    cfg.lm_head_ce_save_stats = True
+    stats_loss = post(labels)
+    assert model.output_layer.calls == 0
+    torch.testing.assert_close(stats_loss, chunked_loss, rtol=0, atol=LIMITS["loss_abs"])
+    cfg.lm_head_ce_save_stats = False
     cfg.lm_head_token_chunk_size = 0
     dense_loss = post(labels)
     assert model.output_layer.calls == 1
@@ -170,6 +268,7 @@ def check_gpt_route():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--saved-ce-stats", action="store_true", help="On GPU, qualify saved CE stats against the chunked control.")
     args = parser.parse_args()
     assert os.environ.get("WORLD_SIZE", "1") == "1"
     validate_config()
@@ -179,7 +278,11 @@ def main():
         torch.cuda.set_device(device)
         dist.init_process_group("nccl", rank=0, world_size=1)
         try:
-            compare(device, (4096, 2, 3584, 200064), 512, measure_peaks=True)
+            if args.saved_ce_stats:
+                check_saved_ce_gradient(device)
+                compare_saved_ce_head(device, (4096, 2, 3584, 200064), 512)
+            else:
+                compare(device, (4096, 2, 3584, 200064), 512, measure_peaks=True)
         finally:
             dist.destroy_process_group()
     else:
@@ -187,6 +290,8 @@ def main():
             dist.init_process_group("gloo", rank=0, world_size=1, init_method=f"file://{Path(tmp) / 'rdzv'}")
             try:
                 check_gpt_route()
+                check_saved_ce_gradient(torch.device("cpu"))
+                compare_saved_ce_head(torch.device("cpu"), (9, 2, 64, 8201), 8)
                 for shape, cap in (((17, 2, 128, 257), 8), ((29, 3, 128, 8201), 15),
                                    ((8, 2, 128, 200064), 8), ((33, 1, 64, 1025), 512)):
                     compare(torch.device("cpu"), shape, cap)

@@ -699,6 +699,7 @@ class GPTModel(LanguageModule):
                 labels,
                 self.compute_language_model_loss,
                 self.config.lm_head_token_chunk_size,
+                save_ce_stats=self.config.lm_head_ce_save_stats,
             )
 
         if self.training and labels is not None:

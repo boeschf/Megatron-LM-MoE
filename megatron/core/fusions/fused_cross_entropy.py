@@ -196,3 +196,43 @@ def fused_vocab_parallel_cross_entropy(vocab_parallel_logits, target, tp_group):
 
     """
     return _VocabParallelCrossEntropy.apply(vocab_parallel_logits, target, tp_group)
+
+
+def full_vocab_cross_entropy_with_stats(logits, target):
+    """Compute native TP1 loss and save three FP32 scalars per token, not softmax."""
+    fp32_logits, row_max = calculate_logits_max(logits)
+    _, _, totals, _ = calculate_predicted_logits(
+        fp32_logits, target, row_max, 0, logits.size(-1)
+    )
+    predicted, denominator, other_exp_sum = totals.chunk(3, dim=0)
+    # Match the native loss, including small positive losses for dominant targets.
+    loss = torch.nn.functional.softplus(other_exp_sum.log() - predicted)
+    target_grad = -(other_exp_sum / denominator)
+    return loss, torch.stack((row_max, denominator, target_grad))
+
+
+@jit_fuser
+def _full_vocab_gradient(logits, row_max, denominator, grad_output):
+    """Recreate non-target gradients with FP32 math and one final BF16 cast."""
+    # These operations can fuse into one BF16-output kernel. Without fusion,
+    # the only FP32 vocabulary-sized scratch is the upcast, mutated in place.
+    gradient = logits.float()
+    gradient.sub_(row_max.unsqueeze(-1)).exp_()
+    gradient.div_(denominator.unsqueeze(-1)).mul_(grad_output.unsqueeze(-1))
+    return gradient.to(logits.dtype)
+
+
+def full_vocab_cross_entropy_backward_from_stats(logits, target, grad_output, stats):
+    """Use replayed logits and saved TP1 statistics without repeating any row reduction."""
+    row_max, denominator, target_grad = stats.unbind()
+    gradient = _full_vocab_gradient(logits, row_max, denominator, grad_output)
+    vocab = logits.size(-1)
+    grad_2d = gradient.view(-1, vocab)
+    target = target.reshape(-1, 1)
+    valid = (target >= 0) & (target < vocab)
+    index = target.masked_fill(~valid, 0)
+    # Apply the upstream scale before rounding, as on the native path. Out-of-range
+    # targets have no local target entry; leave their full softmax gradient alone.
+    replacement = (target_grad * grad_output).reshape(-1, 1).to(logits.dtype)
+    grad_2d.scatter_(1, index, torch.where(valid, replacement, grad_2d.gather(1, index)))
+    return gradient
