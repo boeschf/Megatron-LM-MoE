@@ -7,6 +7,7 @@ from megatron.core.fusions.fused_cross_entropy import (
     full_vocab_cross_entropy_backward_from_stats,
     full_vocab_cross_entropy_with_stats,
 )
+from megatron.core.models.gpt import lm_head_wgrad_hipblaslt
 
 
 _MAX_TOKENS = 512
@@ -18,6 +19,7 @@ class _ChunkedLMHead(torch.autograd.Function):
     def forward(ctx, hidden, weight, labels, loss_fn, rows, save_ce_stats):
         ctx.loss_fn = loss_fn
         ctx.rows = rows
+        ctx.fused_wgrad = lm_head_wgrad_hipblaslt.selected_table() is not None
         batch, length = labels.shape
         losses = torch.empty((batch, length), dtype=torch.float32, device=hidden.device)
         stats = (
@@ -45,9 +47,9 @@ class _ChunkedLMHead(torch.autograd.Function):
         hidden, weight, labels, stats = ctx.saved_tensors
         need_dx, need_dw = ctx.needs_input_grad[:2]
         dx = torch.empty_like(hidden) if need_dx else None
-        # Only the running weight gradient is full-vocabulary. Per-tile BF16 GEMMs
-        # round their partial sums before the FP32 addition; qualify this against
-        # the unsplit BF16 projection backward rather than claiming bitwise equality.
+        # Only the running weight gradient is full-vocabulary. The default
+        # per-tile BF16 GEMMs round their partials before the FP32 add; the
+        # opt-in hipBLASLt path adds the FP32 result directly.
         dw = torch.zeros_like(weight, dtype=torch.float32) if need_dw else None
         for start in range(0, hidden.shape[0], ctx.rows):
             end = min(start + ctx.rows, hidden.shape[0])
@@ -72,9 +74,12 @@ class _ChunkedLMHead(torch.autograd.Function):
                 torch.mm(dlogits, weight, out=dx[start:end].view(-1, hidden.shape[-1]))
             if need_dw:
                 x = x.flatten(0, 1)
-                for lo in range(0, weight.shape[0], _WGRAD_VOCAB_TILE):
-                    hi = min(lo + _WGRAD_VOCAB_TILE, weight.shape[0])
-                    dw[lo:hi].add_(dlogits[:, lo:hi].t().matmul(x))
+                if ctx.fused_wgrad:
+                    lm_head_wgrad_hipblaslt.add_chunk(dw, dlogits, x)
+                else:
+                    for lo in range(0, weight.shape[0], _WGRAD_VOCAB_TILE):
+                        hi = min(lo + _WGRAD_VOCAB_TILE, weight.shape[0])
+                        dw[lo:hi].add_(dlogits[:, lo:hi].t().matmul(x))
             del dlogits
         # Return gradients through the original Parameter's autograd/DDP path.
         return dx, dw.to(weight.dtype) if need_dw else None, None, None, None, None
@@ -99,6 +104,11 @@ def chunked_lm_head_loss(hidden, weight, labels, loss_fn, max_tokens, *, save_ce
         or hidden.device != labels.device
     ):
         raise ValueError("Chunked LM head requires contiguous BF16 [S,B,H] and [V,H], and [B,S] labels")
+    if lm_head_wgrad_hipblaslt.selected_table() is not None and (
+        not save_ce_stats or max_tokens != _MAX_TOKENS or hidden.shape != (4096, 2, 3584)
+        or weight.shape != (200064, 3584) or not hidden.is_cuda or not weight.requires_grad
+    ):
+        raise ValueError("Fused LM-head wgrad requires the exact saved-CE Chonk training head")
     return _ChunkedLMHead.apply(
         hidden, weight, labels, loss_fn, max_tokens // hidden.shape[1], save_ce_stats
     )
